@@ -7,7 +7,7 @@ import (
 )
 
 func main() {
-	officeFilePath := flag.String("f", "", "file to sign (.xlsm, .docm, .pptm)")
+	officeFilePath := flag.String("f", "", "file to sign (.xlsm, .xlsb, .xltm, .xlam, .docm, .dotm, .pptm, .ppam, .vsdm, .vssm, .vstm)")
 	certPath := flag.String("c", "", "certificate for signing (.crt)")
 	keyPath := flag.String("s", "", "private key for signing (.key)")
 	caPath := flag.String("i", "", "(optional) issuing certificate (.pem)")
