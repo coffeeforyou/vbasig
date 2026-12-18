@@ -11,9 +11,10 @@ type Relationships struct {
 }
 
 type Relationship struct {
-	ID     string `xml:"Id,attr"`
-	Type   string `xml:"Type,attr"`
-	Target string `xml:"Target,attr"`
+	ID         string `xml:"Id,attr"`
+	Type       string `xml:"Type,attr"`
+	Target     string `xml:"Target,attr"`
+	TargetMode string `xml:"TargetMode,attr,omitempty"`
 }
 
 func AddRels(xmlData []byte, path string, so SignOptions) ([]byte, error) {
@@ -34,11 +35,6 @@ func AddRels(xmlData []byte, path string, so SignOptions) ([]byte, error) {
 		relationships.updateRelationship("vbaProjectSignatureV3.bin", "http://schemas.microsoft.com/office/2020/07/relationships/vbaProjectSignatureV3")
 	}
 
-	// Step 3: Renumber items to ensure unique ids
-	for i, r := range relationships.Relationships {
-		r.ID = fmt.Sprintf("rId%d", i+1)
-	}
-
 	// Step 3: Marshal struct back to XML
 	output, err := xml.MarshalIndent(relationships, "", "  ")
 	if err != nil {
@@ -53,10 +49,21 @@ func AddRels(xmlData []byte, path string, so SignOptions) ([]byte, error) {
 func (t *Relationships) updateRelationship(target string, relType string) {
 	for _, r := range t.Relationships {
 		if r.Target == target {
+			r.Type = relType
+			r.TargetMode = ""
 			return
 		}
 	}
+	ids := make(map[string]bool, len(t.Relationships))
+	for _, r := range t.Relationships {
+		ids[r.ID] = true
+	}
+	i := 1
+	for ids[fmt.Sprintf("rId%d", i)] {
+		i++
+	}
 	t.Relationships = append(t.Relationships, &Relationship{
+		ID:     fmt.Sprintf("rId%d", i),
 		Target: target,
 		Type:   relType,
 	})
