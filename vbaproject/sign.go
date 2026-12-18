@@ -31,17 +31,17 @@ func SignVbaProject(officeFilePath string, certPath string, keyPath string, caPa
 	defer zipReader.Close()
 
 	// Type of Office file
-	var pathToVba, newFileExt string
-	switch filepath.Ext(officeFilePath) {
-	case ".docm":
+	var pathToVba string
+	newFileExt := strings.TrimPrefix(filepath.Ext(officeFilePath), ".")
+	switch strings.ToLower(newFileExt) {
+	case "docm", "dotm":
 		pathToVba = "word"
-		newFileExt = "docm"
-	case ".xlsm":
+	case "xlsm", "xlsb", "xltm", "xlam":
 		pathToVba = "xl"
-		newFileExt = "xlsm"
-	case ".pptm":
+	case "pptm", "ppam":
 		pathToVba = "ppt"
-		newFileExt = "pptm"
+	case "vsdm", "vssm", "vstm":
+		pathToVba = "visio"
 	default:
 		util.TerminateIfErr(fmt.Errorf("unknown file extension: %s", filepath.Ext(officeFilePath)))
 	}
@@ -61,7 +61,7 @@ func SignVbaProject(officeFilePath string, certPath string, keyPath string, caPa
 	// Base name of new file
 	baseName := strings.TrimSuffix(officeFilePath, filepath.Ext(officeFilePath))
 
-	// Create new xlsm/docm file
+	// Create signed copy
 	zipfile, err := os.Create(fmt.Sprintf("%s-signed.%s", baseName, newFileExt))
 	util.TerminateIfErr(err)
 	defer zipfile.Close()
@@ -144,11 +144,11 @@ func SignVbaProject(officeFilePath string, certPath string, keyPath string, caPa
 	util.TerminateIfErr(err)
 
 	for _, entry := range zipReader.File {
-		if strings.HasSuffix(entry.Name, "vbaProjectSignature.bin") ||
-			strings.HasSuffix(entry.Name, "vbaProjectSignatureAgile.bin") ||
-			strings.HasSuffix(entry.Name, "vbaProjectSignatureV3.bin") ||
-			strings.HasSuffix(entry.Name, "bin.rels") ||
-			strings.HasSuffix(entry.Name, "[Content_Types].xml") {
+		if entry.Name == pathToVba+"/vbaProjectSignature.bin" ||
+			entry.Name == pathToVba+"/vbaProjectSignatureAgile.bin" ||
+			entry.Name == pathToVba+"/vbaProjectSignatureV3.bin" ||
+			entry.Name == pathToVba+"/_rels/vbaProject.bin.rels" ||
+			entry.Name == "[Content_Types].xml" {
 			continue
 		}
 		writer, err := zipWriter.Create(entry.Name)
