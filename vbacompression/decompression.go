@@ -3,151 +3,76 @@ package vbacompression
 import (
 	"encoding/binary"
 	"fmt"
+	"math/bits"
 )
 
-// The CompressedContainer is a SignatureByte followed by array of CompressedChunk structures.
-func DecompressContainer(compressedData []byte) ([]byte, uint16, error) {
-	// Keep track of position in compressed data
-	var pos uint16 = 0
-	// all decompressed data
-	decompressedBuffer := []uint8{}
-	// Check signature byte
-	if compressedData[pos] != 0x01 {
-		return nil, 0, fmt.Errorf("invalid signature byte")
+const chunkSize = 4096
+
+// DecompressContainer decodes MS-OVBA compressed chunks. All end offsets are exclusive.
+func DecompressContainer(data []byte) ([]byte, int, error) {
+	if len(data) == 0 || data[0] != 1 {
+		return nil, 0, fmt.Errorf("invalid VBA container signature")
 	}
-	pos++
-	// Decompress chunks until no data left
-	for pos < uint16(len(compressedData)-1) {
-		decompressedBufferNew, newPos, err := decompressChunk(compressedData, pos, decompressedBuffer)
-		if err != nil {
-			return nil, 0, err
+	var output []byte
+	for pos := 1; pos < len(data); {
+		if len(data)-pos < 2 {
+			return nil, 0, fmt.Errorf("truncated VBA chunk header")
 		}
-		decompressedBuffer = decompressedBufferNew
-		pos = newPos
-	}
-	return decompressedBuffer, pos, nil
-}
-
-func decompressChunk(compressedData []byte, pos uint16, decompressedBuffer []byte) ([]byte, uint16, error) {
-	// Read the header, first 2 bytes
-	headerBits := binary.LittleEndian.Uint16(compressedData[pos : pos+2])
-	pos += 2
-	// CompressedChunkSize is an unsigned integer that specifies the number of bytes in the CompressedChunk minus 3 (-1 and 2 header bytes). MUST be greater than or equal to zero.
-	// If CompressedChunkFlag is equal to 0b1, this element MUST be less than or equal to 4095. If CompressedChunkFlag is equal to 0b0, this element MUST be 4095.
-	compressedChunkSize := (headerBits & 0b0000_1111_1111_1111)            // only 12 bits on the right relevant.
-	compressedChunkSignature := (headerBits & 0b0111_0000_0000_0000) >> 12 // constant 3 bits, must be 011
-	compressedChunkFlag := (headerBits & 0b1000_0000_0000_0000) >> 15      // only first bit relevant
-	// sanity checks
-	if compressedChunkSignature != 0b011 {
-		return nil, 0, fmt.Errorf("invalid chunk signature at pos %d of %d ", pos, len(compressedData))
-	}
-	if compressedChunkSize < 3 || (compressedChunkFlag == 1 && compressedChunkSize > 4095) || (compressedChunkFlag == 0 && compressedChunkSize != 4095) {
-		return nil, 0, fmt.Errorf("invalid combination of chunk flag %d and chunk size %d at pos %d of %d", compressedChunkFlag, compressedChunkSize, pos, len(compressedData))
-	}
-	// last byte of chunk in compressed data
-	var chunkEndPos uint16 = pos + compressedChunkSize
-	// The location of the first byte of the DecompressedChunk within the DecompressedBuffer
-	var decompressedChunkStart = uint16(len(decompressedBuffer))
-
-	// Determine if uncompress chunk based on flag
-	if compressedChunkFlag == 1 {
-		var err error
-		for pos < chunkEndPos {
-			decompressedBuffer, pos, err = decompressTokenSequence(compressedData, pos, decompressedBuffer, chunkEndPos, decompressedChunkStart)
+		header := binary.LittleEndian.Uint16(data[pos:])
+		end := pos + 3 + int(header&0xfff)
+		if header&0x7000 != 0x3000 || end > len(data) {
+			return nil, 0, fmt.Errorf("invalid VBA chunk at %d", pos)
+		}
+		payload := data[pos+2 : end]
+		if header&0x8000 == 0 {
+			if len(payload) != chunkSize {
+				return nil, 0, fmt.Errorf("invalid raw VBA chunk size")
+			}
+			output = append(output, payload...)
+		} else {
+			chunk, err := decodeChunk(payload)
 			if err != nil {
-				return nil, 0, err
+				return nil, 0, fmt.Errorf("VBA chunk at %d: %w", pos, err)
 			}
+			output = append(output, chunk...)
 		}
-	} else {
-		// uncompressed data, just copy
-		decompressedBuffer = append(decompressedBuffer, compressedData[pos:pos+4096]...)
-		pos = pos + 4096
+		pos = end
 	}
-	return decompressedBuffer, pos, nil
+	return output, len(data), nil
 }
 
-func decompressTokenSequence(compressedData []byte, pos uint16, decompressedBuffer []byte, chunkEndPos uint16, decompressedChunkStart uint16) ([]byte, uint16, error) {
-	// Keeping track of errors
-	var err error
-	// FlagByte (1 byte): Each bit specifies the type of a Token in the TokenSequence. A value of 0b0 specifies a LiteralToken. A value of 0b1 specifies a CopyToken.
-	flagByte := compressedData[pos]
-	pos++
-	for range 8 {
-		switch flagByte & 0b0000_0001 {
-		case 0x00:
-			literalToken := compressedData[pos]
-			decompressedBuffer = append(decompressedBuffer, literalToken)
-			pos++
-		case 0x01:
-			decompressedBuffer, pos, err = decodeCopyToken(compressedData, pos, decompressedBuffer, decompressedChunkStart)
-			if err != nil {
-				return nil, 0, err
+// Copy offsets refer only to bytes already decoded within this chunk.
+func decodeChunk(data []byte) ([]byte, error) {
+	chunk := make([]byte, 0, chunkSize)
+	for len(data) > 0 {
+		flags := data[0]
+		data = data[1:]
+		for bit := 0; bit < 8 && len(data) > 0; bit++ {
+			if len(chunk) >= chunkSize {
+				return nil, fmt.Errorf("expanded chunk too large")
+			}
+			if flags&(1<<bit) == 0 {
+				chunk = append(chunk, data[0])
+				data = data[1:]
+				continue
+			}
+			if len(data) < 2 || len(chunk) == 0 {
+				return nil, fmt.Errorf("invalid copy token")
+			}
+			token := int(binary.LittleEndian.Uint16(data))
+			data = data[2:]
+			offsetBits := max(4, bits.Len(uint(len(chunk)-1)))
+			lengthBits := 16 - offsetBits
+			distance := (token >> lengthBits) + 1
+			length := (token & ((1 << lengthBits) - 1)) + 3
+			if distance > len(chunk) || length > chunkSize-len(chunk) {
+				return nil, fmt.Errorf("copy outside VBA chunk")
+			}
+			// Overlapping copies can refer to bytes added by this token.
+			for range length {
+				chunk = append(chunk, chunk[len(chunk)-distance])
 			}
 		}
-		if pos >= chunkEndPos {
-			if pos == chunkEndPos {
-				decompressedBuffer = append(decompressedBuffer, compressedData[pos])
-			}
-			pos = chunkEndPos + 1
-			break
-		}
-		flagByte = flagByte >> 1
 	}
-	return decompressedBuffer, pos, nil
-}
-
-func decodeCopyToken(compressedData []byte, pos uint16, decompressedBuffer []byte, decompressedChunkStart uint16) ([]byte, uint16, error) {
-	copyToken := binary.LittleEndian.Uint16(compressedData[pos : pos+2])
-	// number of bits in copyToken for length of copied sequence, function expects DecompressedCurrent minus DecompressedChunkStart
-	tokenLenBitCount, err := getCopyTokenOffsetBitCount(uint16(len(decompressedBuffer)) - decompressedChunkStart)
-	if err != nil {
-		return nil, 0, err
-	}
-	// number of bits in copyToken for offset of copied sequence
-	tokenOffBitCount := 16 - tokenLenBitCount
-	// split copyToken to determine offset and length
-	lengthmask := ^uint16(0) >> tokenOffBitCount
-	// Length is the number of bytes minus three in the CopySequence.
-	tokenLen := uint16(copyToken&lengthmask) + 3
-	// Offset is the difference between DecompressedCurrent and the start of the CopySequence minus one.
-	// tokenOff = DecompressedCurrent - copyStart - 1  -> copyStart = DecompressedCurrent - tokenOff - 1
-	tokenOff := uint16(copyToken >> (tokenLenBitCount))
-	// position in already decompressed data where copied byte sequence with tokenLen starts
-	copyStart := uint16(len(decompressedBuffer)) - tokenOff - 1
-	for range tokenLen {
-		decompressedBuffer = append(decompressedBuffer, decompressedBuffer[copyStart])
-		copyStart++
-	}
-	return decompressedBuffer, pos + 2, nil
-}
-
-func getCopyTokenOffsetBitCount(decompressedBufferLength uint16) (uint16, error) {
-	if decompressedBufferLength <= 16 {
-		return 12, nil
-	}
-	if decompressedBufferLength <= 32 {
-		return 11, nil
-	}
-	if decompressedBufferLength <= 64 {
-		return 10, nil
-	}
-	if decompressedBufferLength <= 128 {
-		return 9, nil
-	}
-	if decompressedBufferLength <= 256 {
-		return 8, nil
-	}
-	if decompressedBufferLength <= 512 {
-		return 7, nil
-	}
-	if decompressedBufferLength <= 1024 {
-		return 6, nil
-	}
-	if decompressedBufferLength <= 2048 {
-		return 5, nil
-	}
-	if decompressedBufferLength <= 4096 {
-		return 4, nil
-	}
-	return 0, fmt.Errorf("decompressed data length too high")
+	return chunk, nil
 }
